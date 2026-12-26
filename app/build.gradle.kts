@@ -10,7 +10,7 @@ android {
         applicationId = "com.ian.gemmaassistant"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
+        versionCode = 2
         versionName = "0.1"
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -23,6 +23,7 @@ android {
         }
     }
     buildTypes { release { signingConfig = signingConfigs.getByName("release") } }
+    packaging { jniLibs { useLegacyPackaging = true } }
     buildFeatures { compose = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -31,6 +32,7 @@ android {
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.18.0")
     implementation("io.noties.markwon:core:4.6.2")
     implementation("io.noties.markwon:html:4.6.2")
     implementation("io.noties.markwon:ext-tables:4.6.2")

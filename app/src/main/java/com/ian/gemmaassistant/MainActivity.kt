@@ -23,19 +23,21 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val vm: ChatViewModel by viewModels()
+    private val speaker: Speaker by viewModels()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             val ctx = LocalContext.current
             val colors = if (Build.VERSION.SDK_INT >= 31) dynamicLightColorScheme(ctx) else lightColorScheme()
-            MaterialTheme(colorScheme = colors) { ChatScreen(vm) }
+            MaterialTheme(colorScheme = colors) { ChatScreen(vm, speaker) }
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(vm: ChatViewModel) {
+fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
+    var settings by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val list = rememberLazyListState()
@@ -45,10 +47,12 @@ fun ChatScreen(vm: ChatViewModel) {
     val messages = vm.current.messages
     LaunchedEffect(messages.size) { if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex) }
 
+    if (settings) SettingsDialog(speaker, { model.launch(arrayOf("*/*")) }) { settings = false }
+
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
         ModalDrawerSheet {
             TextButton(onClick = { vm.newChat(); scope.launch { drawer.close() } }) { Text("Chat baru") }
-            TextButton(onClick = { model.launch(arrayOf("*/*")) }) { Text("Impor model") }
+            TextButton(onClick = { settings = true }) { Text("Pengaturan") }
             HorizontalDivider()
             LazyColumn {
                 items(vm.chats, key = { it.id }) { c ->
@@ -61,7 +65,7 @@ fun ChatScreen(vm: ChatViewModel) {
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Column { Text("IA Assistant"); Text(vm.status, style = MaterialTheme.typography.labelSmall) } },
+                    title = { Column { Text("IA Assistant"); Text(speaker.status.ifEmpty { vm.status }, style = MaterialTheme.typography.labelSmall) } },
                     navigationIcon = { IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Default.Menu, "Riwayat") } })
             },
             bottomBar = {
@@ -79,7 +83,13 @@ fun ChatScreen(vm: ChatViewModel) {
             LazyColumn(Modifier.fillMaxSize().padding(pad).padding(horizontal = 16.dp), state = list,
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 items(messages) { m ->
-                    if (m.user) Card { Text(m.text, Modifier.padding(12.dp)) } else Markdown(m.text)
+                    if (m.user) Card { Text(m.text, Modifier.padding(12.dp)) } else Column {
+                        Markdown(m.text)
+                        Row {
+                            TextButton({ speaker.speak(m.text) }, enabled = !vm.busy) { Text("Bacakan") }
+                            TextButton({ speaker.stop() }) { Text("Stop") }
+                        }
+                    }
                 }
             }
         }
