@@ -1,7 +1,20 @@
 package com.ian.gemmaassistant
 
-import android.os.Build
 import android.os.Bundle
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.speech.RecognizerIntent
+import android.widget.Toast
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.compose.BackHandler
+import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -20,6 +33,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.rememberScrollState
@@ -31,11 +45,9 @@ class MainActivity : ComponentActivity() {
     private val speaker: Speaker by viewModels()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent {
-            val ctx = LocalContext.current
-            val colors = if (Build.VERSION.SDK_INT >= 31) dynamicLightColorScheme(ctx) else lightColorScheme()
-            MaterialTheme(colorScheme = colors) { ChatScreen(vm, speaker) }
-        }
+        val bar = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(bar, bar)
+        setContent { MaterialTheme(colorScheme = Colors) { ChatScreen(vm, speaker) } }
     }
 }
 
@@ -54,9 +66,27 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
     val model = rememberLauncherForActivityResult(OpenDocument()) { it?.let(vm::importModel) }
     val export = rememberLauncherForActivityResult(CreateDocument("application/zip")) { it?.let(vm::export) }
     val messages = vm.current.messages
+    // layar tetap menyala selama unduhan
+    val view = LocalView.current
+    LaunchedEffect(vm.downloading) { view.keepScreenOn = vm.downloading }
     LaunchedEffect(messages.size) { if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex) }
 
-    if (settings) SettingsDialog(vm, speaker, { model.launch(arrayOf("*/*")) }) { settings = false }
+    val ctx = LocalContext.current
+    var voice by remember { mutableStateOf(false) }
+    val speech = rememberLauncherForActivityResult(StartActivityForResult()) { r ->
+        val said = r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (!said.isNullOrBlank()) vm.send(said)
+    }
+    fun listen() {
+        try {
+            speaker.stop()
+            speech.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID"))
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(ctx, "Pengenal suara tidak tersedia", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     if (deleting) AlertDialog(
         onDismissRequest = { deleting = false },
@@ -82,10 +112,12 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
             dismissButton = { TextButton({ vm.answer(false) }) { Text("Tolak") } })
     }
 
-    ModalNavigationDrawer(drawerState = drawer, drawerContent = {
+    if (settings) SettingsScreen(vm, speaker, { model.launch(arrayOf("*/*")) }) { settings = false }
+    else if (voice) VoiceScreen(vm, speaker, ::listen) { speaker.stop(); voice = false }
+    else ModalNavigationDrawer(drawerState = drawer, drawerContent = {
         ModalDrawerSheet {
             TextButton(onClick = { vm.newChat(); scope.launch { drawer.close() } }) { Text("Chat baru") }
-            TextButton(onClick = { settings = true }) { Text("Pengaturan") }
+            TextButton(onClick = { settings = true; scope.launch { drawer.close() } }) { Text("Pengaturan") }
             TextButton(onClick = { deleting = true }, enabled = !vm.busy) { Text("Hapus chat ini") }
             TextButton(onClick = { export.launch("hasil.zip") }, enabled = !vm.busy) { Text("Ekspor file chat (ZIP)") }
             HorizontalDivider()
@@ -100,44 +132,97 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
         }
     }) {
         Scaffold(
+            modifier = Modifier.background(Backdrop),
+            containerColor = Color.Transparent,
             topBar = {
-                TopAppBar(
-                    title = { Column { Text("IA Assistant"); Text(speaker.status.ifEmpty { vm.status }, style = MaterialTheme.typography.labelSmall) } },
-                    navigationIcon = { IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Default.Menu, "Riwayat") } })
+                Row(Modifier.statusBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    RoundButton({ scope.launch { drawer.open() } }) { Icon(Icons.Default.Menu, "Riwayat") }
+                    Column(Modifier.weight(1f).padding(horizontal = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("IA Assistant", style = MaterialTheme.typography.titleMedium)
+                        Text(speaker.status.ifEmpty { vm.status }, style = MaterialTheme.typography.labelSmall, color = Muted, maxLines = 1)
+                    }
+                    RoundButton({ settings = true }) { Icon(Icons.Default.Settings, "Pengaturan") }
+                }
             },
             bottomBar = {
-                Column(Modifier.navigationBarsPadding().imePadding().padding(8.dp)) {
-                FilterChip(vm.debugMode, { vm.debugMode = !vm.debugMode }, { Text("Mode debug log") })
-                Row {
-                    IconButton(onClick = { attach.launch(arrayOf("application/zip", "text/*", "application/json", "application/octet-stream", "image/*", "application/pdf",
-                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document")) }, enabled = !vm.busy) {
-                        Icon(Icons.Default.Add, "Unggah file")
+                Column(Modifier.navigationBarsPadding().imePadding().padding(12.dp)) {
+                    if (vm.installed.isEmpty()) Button({ settings = true }, Modifier.fillMaxWidth()) {
+                        Text(if (vm.downloading) "Lihat unduhan" else "Unduh model Gemma")
                     }
-                    OutlinedTextField(input, { input = it }, Modifier.weight(1f), placeholder = { Text("Tulis masalah Anda…") }, maxLines = 5)
-                    if (vm.generating) TextButton({ vm.stop() }) { Text("Stop") }
-                    else IconButton(onClick = { vm.send(input.trim()); input = "" }, enabled = !vm.busy && input.isNotBlank()) {
-                        Icon(Icons.AutoMirrored.Filled.Send, "Kirim")
-                    }
-                }
-                }
-            }
-        ) { pad ->
-            LazyColumn(Modifier.fillMaxSize().padding(pad).padding(horizontal = 16.dp), state = list,
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                itemsIndexed(messages) { i, m ->
-                    if (m.user) Column {
-                        Card { Text(m.text, Modifier.padding(12.dp)) }
-                        TextButton({ input = vm.rewind(i) }, enabled = !vm.busy) { Text("Edit") }
-                    } else Column {
-                        Markdown(m.text)
-                        Row {
-                            TextButton({ speaker.speak(m.text) }, enabled = !vm.busy) { Text("Bacakan") }
-                            TextButton({ speaker.stop() }) { Text("Stop suara") }
-                            if (i == messages.lastIndex) TextButton({ vm.regenerate() }, enabled = !vm.busy) { Text("Buat ulang") }
+                    Column(Modifier.clip(RoundedCornerShape(28.dp)).background(Color.White).padding(8.dp)) {
+                        TextField(input, { input = it }, Modifier.fillMaxWidth(), placeholder = { Text("Tanya apa saja…") }, maxLines = 5,
+                            colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                                focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            RoundButton({ attach.launch(types) }, enabled = !vm.busy) { Icon(Icons.Default.Add, "Unggah file") }
+                            FilterChip(vm.debugMode, { vm.debugMode = !vm.debugMode }, { Text("Debug log") })
+                            Spacer(Modifier.weight(1f))
+                            RoundButton({ voice = true }) { Text("🎤") }
+                            if (vm.generating) RoundButton({ vm.stop() }, dark = true) { Icon(Icons.Default.Close, "Stop") }
+                            else RoundButton({ vm.send(input.trim()); input = "" }, enabled = !vm.busy && input.isNotBlank(), dark = true) {
+                                Icon(Icons.AutoMirrored.Filled.Send, "Kirim")
+                            }
                         }
                     }
                 }
             }
+        ) { pad ->
+            if (messages.isEmpty()) Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Orb(Modifier.size(96.dp), vm.busy)
+                Text("Halo!", style = MaterialTheme.typography.headlineMedium, color = Muted)
+                Text("Ada yang bisa dibantu?", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ActionCard("✨", "Kejutkan saya", "Ide atau cerita kreatif", Violet, Modifier.weight(1f)) { input = "Beri saya satu ide cerita yang mengejutkan." }
+                    ActionCard("🖼️", "Analisis gambar", "Tanya tentang sebuah foto", Pink, Modifier.weight(1f)) { if (!vm.busy) attach.launch(arrayOf("image/*")) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ActionCard("📄", "Ringkas", "Dokumen PDF atau Word", Indigo, Modifier.weight(1f)) { if (!vm.busy) { input = "Ringkas dokumen yang saya unggah."; attach.launch(types) } }
+                    ActionCard("🛠️", "Cari bug", "Periksa log error", Violet, Modifier.weight(1f)) { vm.debugMode = true; input = "Cari penyebab error ini:\n" }
+                }
+            }
+            else LazyColumn(Modifier.fillMaxSize().padding(pad).padding(horizontal = 16.dp), state = list,
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                itemsIndexed(messages) { i, m ->
+                    if (m.user) Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                        Text(m.text, Modifier.padding(start = 48.dp).clip(RoundedCornerShape(22.dp, 6.dp, 22.dp, 22.dp)).background(Ink).padding(14.dp), color = Color.White)
+                        TextButton({ input = vm.rewind(i) }, enabled = !vm.busy) { Text("Edit") }
+                    } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Orb(Modifier.size(28.dp), vm.generating && i == messages.lastIndex)
+                        Column(Modifier.weight(1f)) {
+                            Box(Modifier.clip(RoundedCornerShape(6.dp, 22.dp, 22.dp, 22.dp)).background(Color.White).padding(14.dp)) { Markdown(m.text) }
+                            Row {
+                                TextButton({ speaker.speak(m.text) }, enabled = !vm.busy) { Text("Bacakan") }
+                                TextButton({ speaker.stop() }) { Text("Stop suara") }
+                                if (i == messages.lastIndex) TextButton({ vm.regenerate() }, enabled = !vm.busy) { Text("Buat ulang") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val types = arrayOf("application/zip", "text/*", "application/json", "application/octet-stream", "image/*", "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+@Composable
+fun VoiceScreen(vm: ChatViewModel, speaker: Speaker, onMic: () -> Unit, onClose: () -> Unit) {
+    BackHandler(onBack = onClose)
+    Column(Modifier.fillMaxSize().background(Color.White).systemBarsPadding().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        Text("Bicara dengan asisten", style = MaterialTheme.typography.titleMedium)
+        Text(speaker.status.ifEmpty { vm.status }, style = MaterialTheme.typography.labelMedium, color = Muted)
+        Orb(Modifier.size(240.dp), vm.busy || speaker.status.isNotEmpty())
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+            val last = vm.current.messages.lastOrNull()
+            if (last == null) Text("Ketuk mikrofon, lalu bicara.", color = Muted) else Markdown(last.text)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(40.dp)) {
+            RoundButton({ vm.current.messages.lastOrNull { !it.user }?.let { speaker.speak(it.text) } }, enabled = !vm.busy) { Icon(Icons.Default.PlayArrow, "Bacakan") }
+            RoundButton(onMic, enabled = !vm.busy, dark = true) { Text("🎤") }
+            RoundButton(onClose) { Icon(Icons.Default.Close, "Tutup") }
         }
     }
 }

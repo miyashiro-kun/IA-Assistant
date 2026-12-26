@@ -28,7 +28,6 @@ data class Chat(val id: Long, val messages: List<Msg> = emptyList(), val name: S
 
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val dir = app.filesDir
-    private val model = File(dir, "model.litertlm")
     private val history = File(dir, "history.json")
     private var engine: Engine? = null
     private var conversation: Conversation? = null
@@ -36,6 +35,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("app", 0)
     private val memoryFile = File(dir, "memory.txt")
     private var image: String? = null
+    // "custom" = model hasil impor (nama file lama tetap dipakai)
+    private fun modelFile(id: String) = File(dir, if (id == "custom") "model.litertlm" else "model-$id.litertlm")
+    private fun scan() = listOf("E2B", "E4B", "custom").filter { modelFile(it).exists() }.toSet()
+    var installed by mutableStateOf(scan()); private set
+    var activeModel by mutableStateOf(prefs.getString("model", "custom") ?: "custom"); private set
+    private val model get() = modelFile(activeModel)
     private var lastPicture: String? = null
     private var stopped = false
     private var download: Job? = null
@@ -98,8 +103,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         .openConnection() as HttpURLConnection
                     c.connectTimeout = 30_000
                     c.readTimeout = 30_000
+                    c.setRequestProperty("Accept-Encoding", "identity")
                     if (have > 0) c.setRequestProperty("Range", "bytes=$have-")
                     try {
+                        if (c.responseCode == 416) { part.delete(); error("File sebagian rusak, tekan Unduh lagi") }
                         check(c.responseCode == 200 || c.responseCode == 206) { "HTTP ${c.responseCode}" }
                         val resume = c.responseCode == 206
                         var done = if (resume) have else 0L
@@ -125,15 +132,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         check(done == total) { "Unduhan terputus, tekan Unduh lagi" }
                     } finally { c.disconnect() }
-                    reset(); engine?.close(); engine = null
-                    check(part.renameTo(model)) { "Gagal menyimpan model" }
+                    check(part.renameTo(modelFile(variant))) { "Gagal menyimpan model" }
                 }
+                activate(variant)
             } finally { downloading = false }
         }
     }
     fun cancelDownload() { download?.cancel() }
 
-    var chats by    var gpu by mutableStateOf(prefs.getBoolean("gpu", false)); private set
+    var gpu by mutableStateOf(prefs.getBoolean("gpu", false)); private set
     var memory by mutableStateOf(if (memoryFile.exists()) memoryFile.readText() else ""); private set
 
     private fun reset() { conversation?.close(); conversation = null }
@@ -165,7 +172,29 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     var chats by mutableStateOf(load()); private set
     var current by mutableStateOf(chats.firstOrNull() ?: Chat(System.currentTimeMillis())); private set
     var busy by mutableStateOf(false); private set
-    var status by mutableStateOf(if (model.exists()) "Siap (offline)" else "Impor model dulu"); private set
+    var status by mutableStateOf(readyText()); private set
+
+    private fun readyText() = if (model.exists()) "Siap (offline)" else "Unduh atau impor model dulu"
+
+    private fun unload() { reset(); engine?.close(); engine = null }
+    private fun activate(id: String) {
+        unload()
+        activeModel = id
+        prefs.edit().putString("model", id).apply()
+        installed = scan()
+    }
+    fun useModel(id: String) {
+        if (busy || !modelFile(id).exists()) return
+        activate(id); status = readyText()
+    }
+    fun deleteModel(id: String) {
+        if (busy) return
+        if (id == activeModel) unload()
+        modelFile(id).delete()
+        installed = scan()
+        if (id == activeModel) activate(installed.firstOrNull() ?: "custom")
+        status = readyText()
+    }
 
     fun open(chat: Chat) {
         if (busy) return
@@ -187,7 +216,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (busy) return
         busy = true; status = label
         viewModelScope.launch {
-            status = try { block(); "Siap (offline)" }
+            status = try { block(); readyText() }
             catch (e: CancellationException) { "Dibatalkan" }
             catch (e: Exception) { "Error: ${e.message}" }
             busy = false
@@ -202,8 +231,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             getApplication<Application>().contentResolver.openInputStream(uri)!!.use { i ->
                 tmp.outputStream().use { i.copyTo(it) }
             }
-            check(tmp.renameTo(model)) { "Gagal menyimpan model" }
+            check(tmp.renameTo(modelFile("custom"))) { "Gagal menyimpan model" }
         }
+        activate("custom")
     }
 
     fun attach(uri: Uri) = task("Membaca file…") {
@@ -230,7 +260,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun send(input: String) {
         val text = if (debugMode) focusLog(input, File(dir, "ws/${current.id}")) else input
-        if (!model.exists()) { status = "Impor model dulu"; return }
+        if (!model.exists()) { status = readyText(); return }
         task("Berpikir…") {
             val chat = conversation ?: withContext(Dispatchers.IO) { start() }.also { conversation = it }
             val picture = image
