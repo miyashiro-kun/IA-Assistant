@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
+import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,6 +38,7 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
+    var deleting by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -44,15 +46,24 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
     var input by remember { mutableStateOf("") }
     val attach = rememberLauncherForActivityResult(OpenDocument()) { it?.let(vm::attach) }
     val model = rememberLauncherForActivityResult(OpenDocument()) { it?.let(vm::importModel) }
+    val export = rememberLauncherForActivityResult(CreateDocument("application/zip")) { it?.let(vm::export) }
     val messages = vm.current.messages
     LaunchedEffect(messages.size) { if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex) }
 
-    if (settings) SettingsDialog(speaker, { model.launch(arrayOf("*/*")) }) { settings = false }
+    if (settings) SettingsDialog(vm, speaker, { model.launch(arrayOf("*/*")) }) { settings = false }
+
+    if (deleting) AlertDialog(
+        onDismissRequest = { deleting = false },
+        title = { Text("Hapus chat ini?") },
+        confirmButton = { TextButton({ speaker.stop(); vm.deleteCurrent(); deleting = false }) { Text("Hapus") } },
+        dismissButton = { TextButton({ deleting = false }) { Text("Batal") } })
 
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
         ModalDrawerSheet {
             TextButton(onClick = { vm.newChat(); scope.launch { drawer.close() } }) { Text("Chat baru") }
             TextButton(onClick = { settings = true }) { Text("Pengaturan") }
+            TextButton(onClick = { deleting = true }, enabled = !vm.busy) { Text("Hapus chat ini") }
+            TextButton(onClick = { export.launch("hasil.zip") }, enabled = !vm.busy) { Text("Ekspor file chat (ZIP)") }
             HorizontalDivider()
             LazyColumn {
                 items(vm.chats, key = { it.id }) { c ->
@@ -70,7 +81,8 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
             },
             bottomBar = {
                 Row(Modifier.navigationBarsPadding().imePadding().padding(8.dp)) {
-                    IconButton(onClick = { attach.launch(arrayOf("application/zip", "text/*", "application/json", "application/octet-stream")) }, enabled = !vm.busy) {
+                    IconButton(onClick = { attach.launch(arrayOf("application/zip", "text/*", "application/json", "application/octet-stream", "image/*", "application/pdf",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document")) }, enabled = !vm.busy) {
                         Icon(Icons.Default.Add, "Unggah file")
                     }
                     OutlinedTextField(input, { input = it }, Modifier.weight(1f), placeholder = { Text("Tulis masalah Anda…") }, maxLines = 5)

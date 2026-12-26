@@ -27,6 +27,13 @@ class Speaker(app: Application) : AndroidViewModel(app) {
     var status by mutableStateOf(""); private set
     var rate by mutableStateOf(prefs.getInt("rate", 40000)); private set
     var pitch by mutableStateOf(prefs.getInt("pitch", 0)); private set
+    var useRvc by mutableStateOf(prefs.getBoolean("use", true)); private set
+    fun chooseRvc(v: Boolean) { stop(); useRvc = v; prefs.edit().putBoolean("use", v).apply() }
+    fun deleteModels() = viewModelScope.launch(worker) {
+        listOf("voice", "hubert", "rmvpe").forEach { File(dir, "$it.onnx").delete() }
+        loaded.clear(); version++
+        status = "Model RVC dihapus"
+    }
     var version by mutableStateOf(0); private set
 
     fun has(name: String) = File(dir, "$name.onnx").exists()
@@ -62,7 +69,7 @@ class Speaker(app: Application) : AndroidViewModel(app) {
                 viewModelScope.launch {
                     job = launch {
                         try {
-                            val out = if (has("voice") && has("hubert")) withContext(worker) { convert(source) } else source
+                            val out = if (useRvc && has("voice") && has("hubert")) withContext(worker) { convert(source) } else source
                             player = MediaPlayer().apply {
                                 setDataSource(out.path); prepare()
                                 setOnCompletionListener { status = "" }

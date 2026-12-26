@@ -7,7 +7,21 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
-class Tools(private val ctx: Context, private val root: File) : ToolSet {
+class Tools(private val ctx: Context, private val root: File, private val save: (String) -> Unit) : ToolSet {
+    @Tool(description = "Save a fact about the user for future chats, only when the user asks")
+    fun remember(@ToolParam(description = "Short fact") fact: String): String { save(fact); return "Tersimpan" }
+
+    @Tool(description = "Write a result file that the user can export")
+    fun writeFile(
+        @ToolParam(description = "Relative file path") path: String,
+        @ToolParam(description = "Full file content") content: String
+    ): String = runCatching {
+        val f = safe(path)
+        f.parentFile?.mkdirs()
+        f.writeText(content.take(200_000))
+        "Tersimpan: $path"
+    }.getOrElse { "Error: ${it.message}" }
+
     private fun safe(path: String) = File(root, path).canonicalFile.also {
         require(it.path.startsWith(root.canonicalPath + File.separator)) { "Path ditolak" }
     }

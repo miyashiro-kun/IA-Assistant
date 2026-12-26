@@ -1,6 +1,8 @@
 package com.ian.gemmaassistant
 
 import android.webkit.WebView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import android.widget.TextView
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -25,6 +27,10 @@ fun Markdown(source: String) {
     val ctx = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val color = MaterialTheme.colorScheme.onSurface.toArgb()
+    var saving by remember { mutableStateOf("") }
+    val save = rememberLauncherForActivityResult(CreateDocument("application/octet-stream")) { uri ->
+        uri?.let { u -> ctx.contentResolver.openOutputStream(u)?.use { it.write(saving.toByteArray()) } }
+    }
     var preview by remember { mutableStateOf<String?>(null) }
     val markwon = remember {
         Markwon.builder(ctx).usePlugin(HtmlPlugin.create()).usePlugin(TablePlugin.create(ctx))
@@ -45,6 +51,7 @@ fun Markdown(source: String) {
                         Row {
                             Text(lang.ifEmpty { "kode" }, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
                             if (lang.equals("html", true)) TextButton({ preview = code }) { Text("Pratinjau") }
+                            TextButton({ saving = code; save.launch("kode.${lang.ifEmpty { "txt" }}") }) { Text("Simpan") }
                             TextButton({ clipboard.setText(AnnotatedString(code)) }) { Text("Salin") }
                         }
                         Text(code, Modifier.horizontalScroll(rememberScrollState()), fontFamily = FontFamily.Monospace, softWrap = false)

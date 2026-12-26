@@ -11,7 +11,8 @@ import androidx.compose.ui.Modifier
 import kotlin.math.roundToInt
 
 @Composable
-fun SettingsDialog(speaker: Speaker, onImportGemma: () -> Unit, onClose: () -> Unit) {
+fun SettingsDialog(vm: ChatViewModel, speaker: Speaker, onImportGemma: () -> Unit, onClose: () -> Unit) {
+    var confirm by remember { mutableStateOf(false) }
     var slot by remember { mutableStateOf("voice") }
     val pick = rememberLauncherForActivityResult(OpenDocument()) { uri -> uri?.let { speaker.import(slot, it) } }
     AlertDialog(
@@ -21,7 +22,17 @@ fun SettingsDialog(speaker: Speaker, onImportGemma: () -> Unit, onClose: () -> U
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 TextButton(onImportGemma) { Text("Impor model Gemma") }
+                Row {
+                    Text("Pakai GPU", Modifier.weight(1f))
+                    Switch(vm.gpu, { vm.chooseGpu(it) }, enabled = !vm.busy)
+                }
+                OutlinedTextField(vm.memory, { vm.editMemory(it) }, label = { Text("Ingatan antar-chat") }, enabled = !vm.busy, maxLines = 6)
+                TextButton({ vm.editMemory("") }) { Text("Hapus semua ingatan") }
                 HorizontalDivider()
+                Row {
+                    Text("Pakai suara RVC", Modifier.weight(1f))
+                    Switch(speaker.useRvc, { speaker.chooseRvc(it) })
+                }
                 speaker.version // gambar ulang setelah impor
                 listOf("voice" to "Model suara RVC", "hubert" to "HuBERT / ContentVec", "rmvpe" to "RMVPE (opsional)").forEach { (id, label) ->
                     TextButton({ slot = id; pick.launch(arrayOf("*/*")) }) {
@@ -36,6 +47,9 @@ fun SettingsDialog(speaker: Speaker, onImportGemma: () -> Unit, onClose: () -> U
                 }
                 Text("Pitch: ${speaker.pitch}")
                 Slider(speaker.pitch.toFloat(), { speaker.choosePitch(it.roundToInt()) }, valueRange = -12f..12f)
+                TextButton({ if (confirm) speaker.deleteModels(); confirm = !confirm }) {
+                    Text(if (confirm) "Ketuk lagi untuk menghapus" else "Hapus model RVC")
+                }
                 Text(speaker.status)
             }
         })

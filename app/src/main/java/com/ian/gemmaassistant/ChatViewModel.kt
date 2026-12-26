@@ -11,6 +11,8 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 data class Msg(val user: Boolean, val text: String)
 data class Chat(val id: Long, val messages: List<Msg> = emptyList()) {
@@ -24,6 +26,38 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private var engine: Engine? = null
     private var conversation: Conversation? = null
 
+    private val prefs = app.getSharedPreferences("app", 0)
+    private val memoryFile = File(dir, "memory.txt")
+    private var image: String? = null
+    var gpu by mutableStateOf(prefs.getBoolean("gpu", false)); private set
+    var memory by mutableStateOf(if (memoryFile.exists()) memoryFile.readText() else ""); private set
+
+    private fun reset() { conversation?.close(); conversation = null }
+    fun chooseGpu(v: Boolean) {
+        if (busy) return
+        reset(); engine?.close(); engine = null
+        gpu = v; prefs.edit().putBoolean("gpu", v).apply()
+    }
+    fun editMemory(t: String) {
+        if (busy) return
+        memory = t.take(2000); memoryFile.writeText(memory); reset()
+    }
+    private fun remember(fact: String) {
+        memory = (memory + "\n" + fact).trim().take(2000); memoryFile.writeText(memory)
+    }
+    fun export(uri: Uri) = task("Mengekspor…") {
+        val ws = File(dir, "ws/${current.id}")
+        withContext(Dispatchers.IO) {
+            ZipOutputStream(getApplication<Application>().contentResolver.openOutputStream(uri)!!).use { zip ->
+                ws.walk().filter { it.isFile }.forEach {
+                    zip.putNextEntry(ZipEntry(it.relativeTo(ws).invariantSeparatorsPath))
+                    it.inputStream().use { i -> i.copyTo(zip) }
+                    zip.closeEntry()
+                }
+            }
+        }
+    }
+
     var chats by mutableStateOf(load()); private set
     var current by mutableStateOf(chats.firstOrNull() ?: Chat(System.currentTimeMillis())); private set
     var busy by mutableStateOf(false); private set
@@ -31,10 +65,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun open(chat: Chat) {
         if (busy) return
-        conversation?.close(); conversation = null
+        reset(); image = null
         current = chat
     }
     fun newChat() = open(Chat(System.currentTimeMillis()))
+
+    fun deleteCurrent() {
+        if (busy) return
+        val id = current.id
+        File(dir, "ws/$id").deleteRecursively()
+        chats = chats.filter { it.id != id }
+        save()
+        open(chats.firstOrNull() ?: Chat(System.currentTimeMillis()))
+    }
 
     private fun task(label: String, block: suspend () -> Unit) {
         if (busy) return
@@ -68,6 +111,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val ws = File(dir, "ws/${current.id}").apply { mkdirs() }
             app.contentResolver.openInputStream(uri)!!.use { input ->
                 if (n.endsWith(".zip", true)) unzip(input, ws)
+                else if (n.endsWith(".pdf", true) || n.endsWith(".docx", true))
+                    File(ws, File(n).name + ".txt").writeText(extractText(app, n, input))
+                else if (app.contentResolver.getType(uri)?.startsWith("image/") == true)
+                    image = saveImage(app, uri, ws)
                 else File(ws, File(n).name).outputStream().use { input.copyTo(it) }
             }
             n
@@ -80,12 +127,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (!model.exists()) { status = "Impor model dulu"; return }
         task("Berpikir…") {
             val chat = conversation ?: withContext(Dispatchers.IO) { start() }.also { conversation = it }
+            val picture = image
+            image = null
             add(Msg(true, text))
             var answer = ""
             add(Msg(false, "…"))
             try {
                 withContext(Dispatchers.IO) {
-                    chat.sendMessageAsync(text).collect {
+                    val request = if (picture == null) Contents.of(text) else Contents.of(Content.ImageFile(picture), Content.Text(text))
+                    chat.sendMessageAsync(request).collect {
                         answer += it.toString()
                         withContext(Dispatchers.Main) { replaceLast(answer) }
                     }
@@ -96,23 +146,25 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun start(): Conversation {
         val app = getApplication<Application>()
-        val e = engine ?: Engine(EngineConfig(modelPath = model.path, backend = Backend.CPU(), cacheDir = app.cacheDir.path))
-            .also { it.initialize(); engine = it }
+        fun load(b: Backend) = Engine(EngineConfig(modelPath = model.path, backend = b, visionBackend = b, cacheDir = app.cacheDir.path))
+            .also { try { it.initialize() } catch (x: Exception) { it.close(); throw x } }
+        // kalau GPU gagal, pakai CPU
+        val e = engine ?: (if (gpu) runCatching { load(Backend.GPU()) }.getOrNull() ?: load(Backend.CPU()) else load(Backend.CPU()))
+            .also { engine = it }
         val ws = File(dir, "ws/${current.id}").apply { mkdirs() }
         return e.createConversation(ConversationConfig(
-            systemInstruction = Contents.of("Kamu asisten pemecah masalah. Jawab dalam bahasa pengguna. Pakai alat untuk menghitung dan membaca file."),
+            systemInstruction = Contents.of("Kamu asisten pemecah masalah. Jawab dalam bahasa pengguna. Pakai alat untuk menghitung dan membaca file, dan writeFile untuk menyimpan hasil perbaikan. Panggil remember hanya jika pengguna meminta diingat.\nCatatan tentang pengguna:\n$memory"),
             // hanya 20 pesan terakhir agar muat di konteks
             initialMessages = current.messages.takeLast(20).map { if (it.user) Message.user(it.text) else Message.model(it.text) },
-            tools = listOf(tool(Tools(app, ws)))
+            tools = listOf(tool(Tools(app, ws, ::remember)))
         ))
     }
 
-    private fun add(m: Msg) { update(current.messages + m) }
+    private fun add(m: Msg) { update(current.messages + m); save() }
     private fun replaceLast(t: String) { update(current.messages.dropLast(1) + Msg(false, t)) }
     private fun update(list: List<Msg>) {
         current = current.copy(messages = list)
         chats = listOf(current) + chats.filter { it.id != current.id }
-        save()
     }
 
     private fun save() {
