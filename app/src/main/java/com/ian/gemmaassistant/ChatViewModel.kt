@@ -11,12 +11,19 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 data class Msg(val user: Boolean, val text: String)
-data class Chat(val id: Long, val messages: List<Msg> = emptyList()) {
-    val title get() = messages.firstOrNull()?.text?.take(32) ?: "Chat baru"
+data class Chat(val id: Long, val messages: List<Msg> = emptyList(), val name: String = "") {
+    val title get() = if (name.isNotBlank()) name else messages.firstOrNull()?.text?.take(32) ?: "Chat baru"
 }
 
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
@@ -29,7 +36,104 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("app", 0)
     private val memoryFile = File(dir, "memory.txt")
     private var image: String? = null
-    var gpu by mutableStateOf(prefs.getBoolean("gpu", false)); private set
+    private var lastPicture: String? = null
+    private var stopped = false
+    private var download: Job? = null
+    var generating by mutableStateOf(false); private set
+    var downloading by mutableStateOf(false); private set
+
+    var allowPython by mutableStateOf(prefs.getBoolean("python", false)); private set
+    var approval by mutableStateOf<Pair<String, CompletableFuture<Boolean>>?>(null); private set
+    var debugMode by mutableStateOf(false)
+    fun choosePython(v: Boolean) { allowPython = v; prefs.edit().putBoolean("python", v).apply() }
+    fun answer(ok: Boolean) { approval?.second?.complete(ok); approval = null }
+
+    // dipanggil dari thread alat, menunggu persetujuan pengguna
+    private fun python(code: String, ws: File): String = runCatching {
+        if (!allowPython) return "Python dimatikan di Pengaturan"
+        val ok = CompletableFuture<Boolean>()
+        approval = code to ok
+        if (!ok.get(2, TimeUnit.MINUTES)) return "Ditolak pengguna"
+        if (!Python.isStarted()) Python.start(AndroidPlatform(getApplication()))
+        Python.getInstance().getModule("runner").callAttr("run", code, ws.path).toString()
+    }.getOrElse { approval = null; "Error: ${it.message}" }
+
+    fun stop() {
+        answer(false)
+        if (generating) { stopped = true; conversation?.cancelProcess() }
+    }
+    fun rename(name: String) {
+        if (busy) return
+        current = current.copy(name = name.trim())
+        chats = chats.map { if (it.id == current.id) current else it }
+        save()
+    }
+    // hapus pesan mulai dari index, kembalikan teksnya untuk diedit
+    fun rewind(index: Int): String {
+        if (busy) return ""
+        val text = current.messages[index].text
+        reset(); update(current.messages.take(index)); save()
+        return text
+    }
+    fun regenerate() {
+        val i = current.messages.indexOfLast { it.user }
+        if (busy || i < 0 || !model.exists()) return
+        val picture = lastPicture
+        val text = rewind(i)
+        image = picture
+        send(text)
+    }
+
+    fun downloadModel(variant: String) {
+        if (busy) return
+        downloading = true
+        task("Menghubungi server…") {
+            try {
+                withContext(Dispatchers.IO) {
+                    download = coroutineContext.job
+                    val file = "gemma-4-$variant-it"
+                    val part = File(dir, "$variant.part")
+                    val have = part.length()
+                    val c = URL("https://huggingface.co/litert-community/$file-litert-lm/resolve/main/$file.litertlm")
+                        .openConnection() as HttpURLConnection
+                    c.connectTimeout = 30_000
+                    c.readTimeout = 30_000
+                    if (have > 0) c.setRequestProperty("Range", "bytes=$have-")
+                    try {
+                        check(c.responseCode == 200 || c.responseCode == 206) { "HTTP ${c.responseCode}" }
+                        val resume = c.responseCode == 206
+                        var done = if (resume) have else 0L
+                        val total = done + c.contentLengthLong
+                        check(c.contentLengthLong > 0 && dir.usableSpace > c.contentLengthLong) { "Ruang penyimpanan kurang" }
+                        c.inputStream.use { input ->
+                            FileOutputStream(part, resume).use { out ->
+                                val buf = ByteArray(1 shl 16)
+                                var shown = -1L
+                                while (true) {
+                                    ensureActive()
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n)
+                                    done += n
+                                    val percent = done * 100 / total
+                                    if (percent != shown) {
+                                        shown = percent
+                                        withContext(Dispatchers.Main) { status = "Mengunduh $variant: $percent%" }
+                                    }
+                                }
+                            }
+                        }
+                        check(done == total) { "Unduhan terputus, tekan Unduh lagi" }
+                    } finally { c.disconnect() }
+                    reset(); engine?.close(); engine = null
+                    check(part.renameTo(model)) { "Gagal menyimpan model" }
+                }
+            } finally { downloading = false }
+        }
+    }
+    fun cancelDownload() { download?.cancel() }
+
+    var chats by    var gpu by mutableStateOf(prefs.getBoolean("gpu", false)); private set
     var memory by mutableStateOf(if (memoryFile.exists()) memoryFile.readText() else ""); private set
 
     private fun reset() { conversation?.close(); conversation = null }
@@ -65,7 +169,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun open(chat: Chat) {
         if (busy) return
-        reset(); image = null
+        reset(); image = null; lastPicture = null
         current = chat
     }
     fun newChat() = open(Chat(System.currentTimeMillis()))
@@ -84,6 +188,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         busy = true; status = label
         viewModelScope.launch {
             status = try { block(); "Siap (offline)" }
+            catch (e: CancellationException) { "Dibatalkan" }
             catch (e: Exception) { "Error: ${e.message}" }
             busy = false
         }
@@ -123,15 +228,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         conversation?.close(); conversation = null
     }
 
-    fun send(text: String) {
+    fun send(input: String) {
+        val text = if (debugMode) focusLog(input, File(dir, "ws/${current.id}")) else input
         if (!model.exists()) { status = "Impor model dulu"; return }
         task("Berpikir…") {
             val chat = conversation ?: withContext(Dispatchers.IO) { start() }.also { conversation = it }
             val picture = image
             image = null
+            lastPicture = picture
+            stopped = false
             add(Msg(true, text))
             var answer = ""
             add(Msg(false, "…"))
+            generating = true
             try {
                 withContext(Dispatchers.IO) {
                     val request = if (picture == null) Contents.of(text) else Contents.of(Content.ImageFile(picture), Content.Text(text))
@@ -140,7 +249,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         withContext(Dispatchers.Main) { replaceLast(answer) }
                     }
                 }
-            } finally { save() }
+            } catch (e: Exception) {
+                if (!stopped) throw e
+            } finally {
+                generating = false
+                if (stopped) { reset(); replaceLast("$answer\n\n_(dihentikan)_") }
+                save()
+            }
         }
     }
 
@@ -156,7 +271,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             systemInstruction = Contents.of("Kamu asisten pemecah masalah. Jawab dalam bahasa pengguna. Pakai alat untuk menghitung dan membaca file, dan writeFile untuk menyimpan hasil perbaikan. Panggil remember hanya jika pengguna meminta diingat.\nCatatan tentang pengguna:\n$memory"),
             // hanya 20 pesan terakhir agar muat di konteks
             initialMessages = current.messages.takeLast(20).map { if (it.user) Message.user(it.text) else Message.model(it.text) },
-            tools = listOf(tool(Tools(app, ws, ::remember)))
+            tools = listOf(tool(Tools(app, ws, ::remember) { python(it, ws) }))
         ))
     }
 
@@ -169,7 +284,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun save() {
         val all = JSONArray(chats.map { c ->
-            JSONObject().put("id", c.id).put("m", JSONArray(c.messages.map { JSONObject().put("u", it.user).put("t", it.text) }))
+            JSONObject().put("id", c.id).put("n", c.name).put("m", JSONArray(c.messages.map { JSONObject().put("u", it.user).put("t", it.text) }))
         })
         history.writeText(all.toString())
     }
@@ -178,7 +293,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         List(a.length()) { i ->
             val c = a.getJSONObject(i)
             val m = c.getJSONArray("m")
-            Chat(c.getLong("id"), List(m.length()) { m.getJSONObject(it).run { Msg(getBoolean("u"), getString("t")) } })
+            Chat(c.getLong("id"), List(m.length()) { m.getJSONObject(it).run { Msg(getBoolean("u"), getString("t")) } }, c.optString("n"))
         }
     }.getOrDefault(emptyList())
 

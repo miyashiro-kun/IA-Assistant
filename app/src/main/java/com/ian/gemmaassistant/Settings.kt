@@ -21,10 +21,21 @@ fun SettingsDialog(vm: ChatViewModel, speaker: Speaker, onImportGemma: () -> Uni
         title = { Text("Pengaturan") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                TextButton(onImportGemma) { Text("Impor model Gemma") }
+                if (vm.downloading) TextButton({ vm.cancelDownload() }) { Text("Batalkan unduhan") }
+                else Row {
+                    listOf("E2B" to "2,6 GB", "E4B" to "3,7 GB").forEach { (id, size) ->
+                        TextButton({ vm.downloadModel(id) }, enabled = !vm.busy) { Text("Unduh $id ($size)") }
+                    }
+                }
+                Text(vm.status)
+                TextButton(onImportGemma, enabled = !vm.busy) { Text("Impor model Gemma") }
                 Row {
                     Text("Pakai GPU", Modifier.weight(1f))
                     Switch(vm.gpu, { vm.chooseGpu(it) }, enabled = !vm.busy)
+                }
+                Row {
+                    Text("Izinkan Python (selalu minta persetujuan)", Modifier.weight(1f))
+                    Switch(vm.allowPython, { vm.choosePython(it) })
                 }
                 OutlinedTextField(vm.memory, { vm.editMemory(it) }, label = { Text("Ingatan antar-chat") }, enabled = !vm.busy, maxLines = 6)
                 TextButton({ vm.editMemory("") }) { Text("Hapus semua ingatan") }

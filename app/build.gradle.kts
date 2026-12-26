@@ -1,4 +1,5 @@
 plugins {
+    id("com.chaquo.python")
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -10,7 +11,7 @@ android {
         applicationId = "com.ian.gemmaassistant"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
+        versionCode = 6
         versionName = "0.1"
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -31,6 +32,7 @@ android {
     }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
+chaquopy { defaultConfig { version = "3.12" } }
 dependencies {
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.18.0")

@@ -11,6 +11,7 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -21,6 +22,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.font.FontFamily
 
 class MainActivity : ComponentActivity() {
     private val vm: ChatViewModel by viewModels()
@@ -38,6 +42,8 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
+    var search by remember { mutableStateOf("") }
+    var newName by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -58,6 +64,24 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
         confirmButton = { TextButton({ speaker.stop(); vm.deleteCurrent(); deleting = false }) { Text("Hapus") } },
         dismissButton = { TextButton({ deleting = false }) { Text("Batal") } })
 
+    newName?.let { name ->
+        AlertDialog(
+            onDismissRequest = { newName = null },
+            title = { Text("Nama chat") },
+            text = { OutlinedTextField(name, { newName = it }, singleLine = true) },
+            confirmButton = { TextButton({ vm.rename(name); newName = null }) { Text("Simpan") } },
+            dismissButton = { TextButton({ newName = null }) { Text("Batal") } })
+    }
+
+    vm.approval?.let { (code, _) ->
+        AlertDialog(
+            onDismissRequest = { vm.answer(false) },
+            title = { Text("Jalankan kode Python ini?") },
+            text = { Text(code, Modifier.verticalScroll(rememberScrollState()), fontFamily = FontFamily.Monospace) },
+            confirmButton = { TextButton({ vm.answer(true) }) { Text("Jalankan") } },
+            dismissButton = { TextButton({ vm.answer(false) }) { Text("Tolak") } })
+    }
+
     ModalNavigationDrawer(drawerState = drawer, drawerContent = {
         ModalDrawerSheet {
             TextButton(onClick = { vm.newChat(); scope.launch { drawer.close() } }) { Text("Chat baru") }
@@ -65,8 +89,10 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
             TextButton(onClick = { deleting = true }, enabled = !vm.busy) { Text("Hapus chat ini") }
             TextButton(onClick = { export.launch("hasil.zip") }, enabled = !vm.busy) { Text("Ekspor file chat (ZIP)") }
             HorizontalDivider()
+            TextButton(onClick = { newName = vm.current.title }, enabled = !vm.busy) { Text("Ganti nama chat ini") }
+            OutlinedTextField(search, { search = it }, Modifier.padding(horizontal = 12.dp), label = { Text("Cari chat") }, singleLine = true)
             LazyColumn {
-                items(vm.chats, key = { it.id }) { c ->
+                items(vm.chats.filter { c -> c.title.contains(search, true) || c.messages.any { it.text.contains(search, true) } }, key = { it.id }) { c ->
                     NavigationDrawerItem(label = { Text(c.title, maxLines = 1) }, selected = c.id == vm.current.id,
                         onClick = { vm.open(c); scope.launch { drawer.close() } })
                 }
@@ -80,26 +106,34 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
                     navigationIcon = { IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Default.Menu, "Riwayat") } })
             },
             bottomBar = {
-                Row(Modifier.navigationBarsPadding().imePadding().padding(8.dp)) {
+                Column(Modifier.navigationBarsPadding().imePadding().padding(8.dp)) {
+                FilterChip(vm.debugMode, { vm.debugMode = !vm.debugMode }, { Text("Mode debug log") })
+                Row {
                     IconButton(onClick = { attach.launch(arrayOf("application/zip", "text/*", "application/json", "application/octet-stream", "image/*", "application/pdf",
                         "application/vnd.openxmlformats-officedocument.wordprocessingml.document")) }, enabled = !vm.busy) {
                         Icon(Icons.Default.Add, "Unggah file")
                     }
                     OutlinedTextField(input, { input = it }, Modifier.weight(1f), placeholder = { Text("Tulis masalah Anda…") }, maxLines = 5)
-                    IconButton(onClick = { vm.send(input.trim()); input = "" }, enabled = !vm.busy && input.isNotBlank()) {
+                    if (vm.generating) TextButton({ vm.stop() }) { Text("Stop") }
+                    else IconButton(onClick = { vm.send(input.trim()); input = "" }, enabled = !vm.busy && input.isNotBlank()) {
                         Icon(Icons.AutoMirrored.Filled.Send, "Kirim")
                     }
+                }
                 }
             }
         ) { pad ->
             LazyColumn(Modifier.fillMaxSize().padding(pad).padding(horizontal = 16.dp), state = list,
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(messages) { m ->
-                    if (m.user) Card { Text(m.text, Modifier.padding(12.dp)) } else Column {
+                itemsIndexed(messages) { i, m ->
+                    if (m.user) Column {
+                        Card { Text(m.text, Modifier.padding(12.dp)) }
+                        TextButton({ input = vm.rewind(i) }, enabled = !vm.busy) { Text("Edit") }
+                    } else Column {
                         Markdown(m.text)
                         Row {
                             TextButton({ speaker.speak(m.text) }, enabled = !vm.busy) { Text("Bacakan") }
-                            TextButton({ speaker.stop() }) { Text("Stop") }
+                            TextButton({ speaker.stop() }) { Text("Stop suara") }
+                            if (i == messages.lastIndex) TextButton({ vm.regenerate() }, enabled = !vm.busy) { Text("Buat ulang") }
                         }
                     }
                 }

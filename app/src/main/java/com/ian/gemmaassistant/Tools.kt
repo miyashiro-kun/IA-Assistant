@@ -7,7 +7,32 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
-class Tools(private val ctx: Context, private val root: File, private val save: (String) -> Unit) : ToolSet {
+class Tools(private val ctx: Context, private val root: File, private val save: (String) -> Unit, private val python: (String) -> String) : ToolSet {
+    @Tool(description = "Run Python code, returns printed output. The user must approve it")
+    fun runPython(@ToolParam(description = "Python code") code: String): String = python(code)
+
+    @Tool(description = "Replace one exact piece of text in a file. Read the file first")
+    fun editFile(
+        @ToolParam(description = "File path") path: String,
+        @ToolParam(description = "Exact existing text, must be unique") oldText: String,
+        @ToolParam(description = "Replacement text") newText: String
+    ): String = runCatching {
+        val f = safe(path)
+        val s = f.readText()
+        val i = s.indexOf(oldText)
+        require(oldText.isNotEmpty() && i >= 0) { "teks lama tidak ditemukan" }
+        require(s.indexOf(oldText, i + 1) < 0) { "teks lama muncul lebih dari sekali" }
+        f.writeText(s.replaceRange(i, i + oldText.length, newText))
+        "Berhasil diubah"
+    }.getOrElse { "Error: ${it.message}" }
+
+    @Tool(description = "List classes and functions with line numbers in a file")
+    fun outline(@ToolParam(description = "File path") path: String): String = runCatching {
+        val def = Regex("^\\s*(?:[\\w@]+\\s+)*(class|interface|object|fun|def|function|fn|struct|enum|impl)\\s")
+        safe(path).readLines().mapIndexedNotNull { i, l -> if (def.containsMatchIn(l)) "${i + 1}: ${l.trim().take(120)}" else null }
+            .take(80).joinToString("\n")
+    }.getOrElse { "Error: ${it.message}" }
+
     @Tool(description = "Save a fact about the user for future chats, only when the user asks")
     fun remember(@ToolParam(description = "Short fact") fact: String): String { save(fact); return "Tersimpan" }
 
