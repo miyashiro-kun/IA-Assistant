@@ -1,5 +1,6 @@
 package com.ian.gemmaassistant
 
+import android.media.MediaMetadataRetriever
 import android.app.Application
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -258,20 +259,24 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         conversation?.close(); conversation = null
     }
 
-    fun send(input: String) {
+    fun send(input: String): Boolean {
+        if (busy) return false
         val text = if (debugMode) focusLog(input, File(dir, "ws/${current.id}")) else input
-        if (!model.exists()) { status = readyText(); return }
+        if (!model.exists()) { status = readyText(); return false }
         task("Berpikir…") {
-            val chat = conversation ?: withContext(Dispatchers.IO) { start() }.also { conversation = it }
+            // riwayat diambil sebelum pesan baru ditambahkan
+            val past = current.messages.filterNot { it.text == "…" || "⚠️" in it.text }
             val picture = image
             image = null
             lastPicture = picture
             stopped = false
             add(Msg(true, text))
+            add(Msg(false, if (conversation == null) "_Memuat model, pertama kali bisa beberapa menit…_" else "_Berpikir…_"))
             var answer = ""
-            add(Msg(false, "…"))
-            generating = true
             try {
+                val chat = conversation ?: withContext(Dispatchers.IO) { start(past) }.also { conversation = it }
+                replaceLast("_Berpikir…_")
+                generating = true
                 withContext(Dispatchers.IO) {
                     val request = if (picture == null) Contents.of(text) else Contents.of(Content.ImageFile(picture), Content.Text(text))
                     chat.sendMessageAsync(request).collect {
@@ -279,17 +284,42 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         withContext(Dispatchers.Main) { replaceLast(answer) }
                     }
                 }
-            } catch (e: Exception) {
-                if (!stopped) throw e
+                if (answer.isBlank() && !stopped) replaceLast("⚠️ Model tidak mengirim jawaban. Coba kirim lagi.")
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                if (!stopped) {
+                    reset()
+                    replaceLast("$answer\n\n⚠️ Gagal: ${e.message}".trim())
+                    throw Exception(e.message)
+                }
             } finally {
                 generating = false
                 if (stopped) { reset(); replaceLast("$answer\n\n_(dihentikan)_") }
                 save()
             }
         }
+        return true
     }
 
-    private fun start(): Conversation {
+    // lampiran berupa teks: lokasi atau info musik
+    fun addNote(text: String) {
+        if (busy) return
+        add(Msg(true, text)); reset()
+    }
+    fun attachMusic(uri: Uri) = task("Membaca musik…") {
+        val info = withContext(Dispatchers.IO) {
+            val r = MediaMetadataRetriever()
+            try {
+                r.setDataSource(getApplication<Application>(), uri)
+                fun tag(k: Int) = r.extractMetadata(k) ?: "tidak diketahui"
+                val sec = (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0) / 1000
+                "Saya melampirkan musik.\nJudul: ${tag(MediaMetadataRetriever.METADATA_KEY_TITLE)}\nArtis: ${tag(MediaMetadataRetriever.METADATA_KEY_ARTIST)}\nDurasi: $sec detik"
+            } finally { r.release() }
+        }
+        add(Msg(true, info)); reset()
+    }
+
+    private fun start(past: List<Msg>): Conversation {
         val app = getApplication<Application>()
         fun load(b: Backend) = Engine(EngineConfig(modelPath = model.path, backend = b, visionBackend = b, cacheDir = app.cacheDir.path))
             .also { try { it.initialize() } catch (x: Exception) { it.close(); throw x } }
@@ -300,7 +330,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         return e.createConversation(ConversationConfig(
             systemInstruction = Contents.of("Kamu asisten pemecah masalah. Jawab dalam bahasa pengguna. Pakai alat untuk menghitung dan membaca file, dan writeFile untuk menyimpan hasil perbaikan. Panggil remember hanya jika pengguna meminta diingat.\nCatatan tentang pengguna:\n$memory"),
             // hanya 20 pesan terakhir agar muat di konteks
-            initialMessages = current.messages.takeLast(20).map { if (it.user) Message.user(it.text) else Message.model(it.text) },
+            initialMessages = past.takeLast(20).map { if (it.user) Message.user(it.text) else Message.model(it.text) },
             tools = listOf(tool(Tools(app, ws, ::remember) { python(it, ws) }))
         ))
     }

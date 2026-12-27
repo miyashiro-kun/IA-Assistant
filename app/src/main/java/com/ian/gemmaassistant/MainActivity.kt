@@ -1,5 +1,19 @@
 package com.ian.gemmaassistant
 
+import android.Manifest
+import android.location.Location
+import android.location.LocationManager
+import android.os.CancellationSignal
+import java.io.File
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.location.LocationManagerCompat
+import androidx.activity.result.contract.ActivityResultContracts.TakePicture
+import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
+import androidx.compose.animation.*
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.rotate
 import android.os.Bundle
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -70,6 +84,8 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
     val view = LocalView.current
     LaunchedEffect(vm.downloading) { view.keepScreenOn = vm.downloading }
     LaunchedEffect(messages.size) { if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex) }
+    // ikuti jawaban yang sedang ditulis
+    LaunchedEffect(messages.lastOrNull()?.text) { if (vm.generating && messages.isNotEmpty()) list.scrollToItem(messages.lastIndex, 100_000) }
 
     val ctx = LocalContext.current
     var voice by remember { mutableStateOf(false) }
@@ -87,6 +103,37 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
             Toast.makeText(ctx, "Pengenal suara tidak tersedia", Toast.LENGTH_SHORT).show()
         }
     }
+
+    var menu by remember { mutableStateOf(false) }
+    val turn by animateFloatAsState(if (menu) 45f else 0f, label = "plus")
+    fun cameraUri() = FileProvider.getUriForFile(ctx, "com.ian.gemmaassistant.files", File(ctx.cacheDir, "camera.jpg"))
+    fun note(t: String) = Toast.makeText(ctx, t, Toast.LENGTH_SHORT).show()
+    val camera = rememberLauncherForActivityResult(TakePicture()) { ok -> if (ok) vm.attach(cameraUri()) }
+    val music = rememberLauncherForActivityResult(OpenDocument()) { it?.let(vm::attachMusic) }
+    fun sendLocation() {
+        val manager = ctx.getSystemService(LocationManager::class.java)
+        val provider = listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
+            .firstOrNull { it in manager.allProviders && manager.isProviderEnabled(it) }
+        if (provider == null) { note("Nyalakan lokasi di HP dulu"); return }
+        note("Mencari lokasi…")
+        try {
+            LocationManagerCompat.getCurrentLocation(manager, provider, null as CancellationSignal?, ContextCompat.getMainExecutor(ctx)) { p: Location? ->
+                if (p == null) note("Lokasi belum ditemukan")
+                else if (vm.busy) note("Tunggu jawaban selesai, lalu coba lagi")
+                else vm.addNote("Lokasi saya: ${p.latitude}, ${p.longitude}\nhttps://maps.google.com/?q=${p.latitude},${p.longitude}")
+            }
+        } catch (e: SecurityException) { note("Izin lokasi ditolak") }
+    }
+    val location = rememberLauncherForActivityResult(RequestMultiplePermissions()) { granted ->
+        if (granted.values.any { it }) sendLocation() else note("Izin lokasi ditolak")
+    }
+    val attachments = listOf<Triple<String, String, () -> Unit>>(
+        Triple("📄", "Dokumen") { attach.launch(types.filter { it != "image/*" }.toTypedArray()) },
+        Triple("🖼️", "Gambar") { attach.launch(arrayOf("image/*")) },
+        Triple("🎵", "Musik") { music.launch(arrayOf("audio/*")) },
+        Triple("📷", "Kamera") { try { camera.launch(cameraUri()) } catch (e: ActivityNotFoundException) { note("Kamera tidak tersedia") } },
+        Triple("📍", "Lokasi") { location.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) }
+    )
 
     if (deleting) AlertDialog(
         onDismissRequest = { deleting = false },
@@ -112,8 +159,13 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
             dismissButton = { TextButton({ vm.answer(false) }) { Text("Tolak") } })
     }
 
-    if (settings) SettingsScreen(vm, speaker, { model.launch(arrayOf("*/*")) }) { settings = false }
-    else if (voice) VoiceScreen(vm, speaker, ::listen) { speaker.stop(); voice = false }
+    AnimatedContent(if (settings) 1 else if (voice) 2 else 0, Modifier.background(Backdrop), label = "layar",
+        transitionSpec = {
+            if (targetState != 0) (slideInHorizontally { it } + fadeIn()) togetherWith fadeOut()
+            else fadeIn() togetherWith (slideOutHorizontally { it } + fadeOut())
+        }) { screen ->
+    if (screen == 1) SettingsScreen(vm, speaker, { model.launch(arrayOf("*/*")) }) { settings = false }
+    else if (screen == 2) VoiceScreen(vm, speaker, { listen() }) { speaker.stop(); voice = false }
     else ModalNavigationDrawer(drawerState = drawer, drawerContent = {
         ModalDrawerSheet {
             TextButton(onClick = { vm.newChat(); scope.launch { drawer.close() } }) { Text("Chat baru") }
@@ -150,24 +202,39 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
                         Text(if (vm.downloading) "Lihat unduhan" else "Unduh model Gemma")
                     }
                     Column(Modifier.clip(RoundedCornerShape(28.dp)).background(Color.White).padding(8.dp)) {
+                        AnimatedVisibility(menu, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                            Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                attachments.forEach { (icon, label, open) ->
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Box(Modifier.size(48.dp).bounce(!vm.busy, RoundedCornerShape(16.dp), Lilac) { menu = false; open() },
+                                            contentAlignment = Alignment.Center) { Text(icon) }
+                                        Text(label, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
                         TextField(input, { input = it }, Modifier.fillMaxWidth(), placeholder = { Text("Tanya apa saja…") }, maxLines = 5,
                             colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
                                 focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent))
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            RoundButton({ attach.launch(types) }, enabled = !vm.busy) { Icon(Icons.Default.Add, "Unggah file") }
+                            RoundButton({ menu = !menu }, enabled = !vm.busy) { Icon(Icons.Default.Add, "Lampirkan", Modifier.rotate(turn)) }
                             FilterChip(vm.debugMode, { vm.debugMode = !vm.debugMode }, { Text("Debug log") })
                             Spacer(Modifier.weight(1f))
                             RoundButton({ voice = true }) { Text("🎤") }
-                            if (vm.generating) RoundButton({ vm.stop() }, dark = true) { Icon(Icons.Default.Close, "Stop") }
-                            else RoundButton({ vm.send(input.trim()); input = "" }, enabled = !vm.busy && input.isNotBlank(), dark = true) {
-                                Icon(Icons.AutoMirrored.Filled.Send, "Kirim")
+                            AnimatedContent(vm.generating, transitionSpec = { (scaleIn() + fadeIn()) togetherWith (scaleOut() + fadeOut()) }, label = "kirim") { working ->
+                                if (working) RoundButton({ vm.stop() }, dark = true) { Icon(Icons.Default.Close, "Stop") }
+                                else RoundButton({ if (vm.send(input.trim())) { input = ""; menu = false } }, enabled = !vm.busy && input.isNotBlank(), dark = true) {
+                                    Icon(Icons.AutoMirrored.Filled.Send, "Kirim")
+                                }
                             }
                         }
                     }
                 }
             }
         ) { pad ->
-            if (messages.isEmpty()) Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(16.dp),
+            AnimatedContent(messages.isEmpty(), label = "isi",
+                transitionSpec = { (slideInVertically(tween(450)) { it / 2 } + fadeIn(tween(450))) togetherWith (slideOutVertically(tween(450)) { -it } + fadeOut(tween(300))) }) { empty ->
+            if (empty) Column(Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Orb(Modifier.size(96.dp), vm.busy)
                 Text("Halo!", style = MaterialTheme.typography.headlineMedium, color = Muted)
@@ -184,10 +251,10 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
             else LazyColumn(Modifier.fillMaxSize().padding(pad).padding(horizontal = 16.dp), state = list,
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 itemsIndexed(messages) { i, m ->
-                    if (m.user) Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                    if (m.user) Column(Modifier.animateItem().fillMaxWidth(), horizontalAlignment = Alignment.End) {
                         Text(m.text, Modifier.padding(start = 48.dp).clip(RoundedCornerShape(22.dp, 6.dp, 22.dp, 22.dp)).background(Ink).padding(14.dp), color = Color.White)
                         TextButton({ input = vm.rewind(i) }, enabled = !vm.busy) { Text("Edit") }
-                    } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    } else Row(Modifier.animateItem(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Orb(Modifier.size(28.dp), vm.generating && i == messages.lastIndex)
                         Column(Modifier.weight(1f)) {
                             Box(Modifier.clip(RoundedCornerShape(6.dp, 22.dp, 22.dp, 22.dp)).background(Color.White).padding(14.dp)) { Markdown(m.text) }
@@ -200,7 +267,9 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
                     }
                 }
             }
+            }
         }
+    }
     }
 }
 

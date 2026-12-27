@@ -1,5 +1,9 @@
 package com.ian.gemmaassistant
 
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -35,6 +39,16 @@ val Colors = lightColorScheme(
     surfaceContainerHigh = Color.White, surfaceContainerHighest = Lilac
 )
 
+// tombol mengecil saat ditekan
+@Composable
+fun Modifier.bounce(enabled: Boolean = true, shape: Shape, color: Color, onClick: () -> Unit): Modifier {
+    val touch = remember { MutableInteractionSource() }
+    val pressed by touch.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) .9f else 1f, spring(dampingRatio = .5f), label = "tekan")
+    return graphicsLayer { scaleX = scale; scaleY = scale }.clip(shape).background(color)
+        .clickable(touch, LocalIndication.current, enabled = enabled, onClick = onClick)
+}
+
 @Composable
 fun Orb(modifier: Modifier, active: Boolean = false) {
     var angle = 0f
@@ -56,15 +70,14 @@ fun Orb(modifier: Modifier, active: Boolean = false) {
 
 @Composable
 fun RoundButton(onClick: () -> Unit, enabled: Boolean = true, dark: Boolean = false, content: @Composable () -> Unit) {
-    Box(Modifier.size(44.dp).clip(CircleShape).background(if (dark) Ink else Color.White)
-        .clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(44.dp).bounce(enabled, CircleShape, if (dark) Ink else Color.White, onClick), contentAlignment = Alignment.Center) {
         CompositionLocalProvider(LocalContentColor provides if (dark) Color.White else Ink, content)
     }
 }
 
 @Composable
 fun ActionCard(icon: String, title: String, text: String, tint: Color, modifier: Modifier, onClick: () -> Unit) {
-    Column(modifier.clip(RoundedCornerShape(22.dp)).background(Color.White).clickable(onClick = onClick).padding(14.dp),
+    Column(modifier.bounce(true, RoundedCornerShape(22.dp), Color.White, onClick).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.size(36.dp).clip(CircleShape).background(tint.copy(alpha = .14f)), contentAlignment = Alignment.Center) { Text(icon) }
         Text(title, style = MaterialTheme.typography.titleSmall)
