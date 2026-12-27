@@ -68,7 +68,6 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
-    var search by remember { mutableStateOf("") }
     var newName by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
@@ -85,7 +84,11 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
     LaunchedEffect(vm.downloading) { view.keepScreenOn = vm.downloading }
     LaunchedEffect(messages.size) { if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex) }
     // ikuti jawaban yang sedang ditulis
-    LaunchedEffect(messages.lastOrNull()?.text) { if (vm.generating && messages.isNotEmpty()) list.scrollToItem(messages.lastIndex, 100_000) }
+    // berhenti mengikuti kalau pengguna menggulir ke atas
+    var follow by remember { mutableStateOf(true) }
+    LaunchedEffect(list.isScrollInProgress) { if (!list.isScrollInProgress) follow = !list.canScrollForward }
+    LaunchedEffect(messages.size) { follow = true }
+    LaunchedEffect(messages.lastOrNull()?.text) { if (follow && vm.generating && messages.isNotEmpty()) list.scrollToItem(messages.lastIndex, 100_000) }
 
     val ctx = LocalContext.current
     var voice by remember { mutableStateOf(false) }
@@ -167,21 +170,13 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
     if (screen == 1) SettingsScreen(vm, speaker, { model.launch(arrayOf("*/*")) }) { settings = false }
     else if (screen == 2) VoiceScreen(vm, speaker, { listen() }) { speaker.stop(); voice = false }
     else ModalNavigationDrawer(drawerState = drawer, drawerContent = {
-        ModalDrawerSheet {
-            TextButton(onClick = { vm.newChat(); scope.launch { drawer.close() } }) { Text("Chat baru") }
-            TextButton(onClick = { settings = true; scope.launch { drawer.close() } }) { Text("Pengaturan") }
-            TextButton(onClick = { deleting = true }, enabled = !vm.busy) { Text("Hapus chat ini") }
-            TextButton(onClick = { export.launch("hasil.zip") }, enabled = !vm.busy) { Text("Ekspor file chat (ZIP)") }
-            HorizontalDivider()
-            TextButton(onClick = { newName = vm.current.title }, enabled = !vm.busy) { Text("Ganti nama chat ini") }
-            OutlinedTextField(search, { search = it }, Modifier.padding(horizontal = 12.dp), label = { Text("Cari chat") }, singleLine = true)
-            LazyColumn {
-                items(vm.chats.filter { c -> c.title.contains(search, true) || c.messages.any { it.text.contains(search, true) } }, key = { it.id }) { c ->
-                    NavigationDrawerItem(label = { Text(c.title, maxLines = 1) }, selected = c.id == vm.current.id,
-                        onClick = { vm.open(c); scope.launch { drawer.close() } })
-                }
-            }
-        }
+        AppDrawer(vm,
+            onOpen = { vm.open(it); scope.launch { drawer.close() } },
+            onNew = { vm.newChat(); scope.launch { drawer.close() } },
+            onSettings = { settings = true; scope.launch { drawer.close() } },
+            onRename = { newName = vm.current.title },
+            onDelete = { deleting = true },
+            onExport = { export.launch("hasil.zip") })
     }) {
         Scaffold(
             modifier = Modifier.background(Backdrop),
@@ -200,6 +195,13 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
                 Column(Modifier.navigationBarsPadding().imePadding().padding(12.dp)) {
                     if (vm.installed.isEmpty()) Button({ settings = true }, Modifier.fillMaxWidth()) {
                         Text(if (vm.downloading) "Lihat unduhan" else "Unduh model Gemma")
+                    }
+                    AnimatedVisibility(vm.replying, Modifier.align(Alignment.CenterHorizontally)) {
+                        Button({ vm.stop() }, Modifier.padding(bottom = 8.dp), colors = ButtonDefaults.buttonColors(containerColor = Ink)) {
+                            Box(Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(Color.White))
+                            Spacer(Modifier.width(10.dp))
+                            Text("Hentikan jawaban")
+                        }
                     }
                     Column(Modifier.clip(RoundedCornerShape(28.dp)).background(Color.White).padding(8.dp)) {
                         AnimatedVisibility(menu, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
@@ -221,8 +223,8 @@ fun ChatScreen(vm: ChatViewModel, speaker: Speaker) {
                             FilterChip(vm.debugMode, { vm.debugMode = !vm.debugMode }, { Text("Debug log") })
                             Spacer(Modifier.weight(1f))
                             RoundButton({ voice = true }) { Text("🎤") }
-                            AnimatedContent(vm.generating, transitionSpec = { (scaleIn() + fadeIn()) togetherWith (scaleOut() + fadeOut()) }, label = "kirim") { working ->
-                                if (working) RoundButton({ vm.stop() }, dark = true) { Icon(Icons.Default.Close, "Stop") }
+                            AnimatedContent(vm.replying, transitionSpec = { (scaleIn() + fadeIn()) togetherWith (scaleOut() + fadeOut()) }, label = "kirim") { working ->
+                                if (working) RoundButton({ vm.stop() }, dark = true) { Box(Modifier.size(14.dp).clip(RoundedCornerShape(3.dp)).background(Color.White)) }
                                 else RoundButton({ if (vm.send(input.trim())) { input = ""; menu = false } }, enabled = !vm.busy && input.isNotBlank(), dark = true) {
                                     Icon(Icons.AutoMirrored.Filled.Send, "Kirim")
                                 }

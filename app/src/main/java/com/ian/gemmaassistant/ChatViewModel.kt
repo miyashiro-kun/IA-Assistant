@@ -1,5 +1,7 @@
 package com.ian.gemmaassistant
 
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import android.media.MediaMetadataRetriever
 import android.app.Application
 import android.net.Uri
@@ -64,9 +66,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         Python.getInstance().getModule("runner").callAttr("run", code, ws.path).toString()
     }.getOrElse { approval = null; "Error: ${it.message}" }
 
+    var replying by mutableStateOf(false); private set
     fun stop() {
         answer(false)
-        if (generating) { stopped = true; conversation?.cancelProcess() }
+        if (busy) stopped = true
+        if (generating) conversation?.cancelProcess()
     }
     fun rename(name: String) {
         if (busy) return
@@ -135,7 +139,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     } finally { c.disconnect() }
                     check(part.renameTo(modelFile(variant))) { "Gagal menyimpan model" }
                 }
-                activate(variant)
+                activate(variant); warmUp()
             } finally { downloading = false }
         }
     }
@@ -147,8 +151,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private fun reset() { conversation?.close(); conversation = null }
     fun chooseGpu(v: Boolean) {
         if (busy) return
-        reset(); engine?.close(); engine = null
+        unload()
         gpu = v; prefs.edit().putBoolean("gpu", v).apply()
+        warmUp()
     }
     fun editMemory(t: String) {
         if (busy) return
@@ -177,7 +182,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun readyText() = if (model.exists()) "Siap (offline)" else "Unduh atau impor model dulu"
 
-    private fun unload() { reset(); engine?.close(); engine = null }
+    private fun unload() { reset(); closeEngine() }
     private fun activate(id: String) {
         unload()
         activeModel = id
@@ -186,7 +191,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun useModel(id: String) {
         if (busy || !modelFile(id).exists()) return
-        activate(id); status = readyText()
+        activate(id); status = readyText(); warmUp()
     }
     fun deleteModel(id: String) {
         if (busy) return
@@ -226,15 +231,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun importModel(uri: Uri) = task("Menyalin model…") {
         withContext(Dispatchers.IO) {
-            conversation?.close(); conversation = null
-            engine?.close(); engine = null
+            withContext(Dispatchers.Main) { unload() }
             val tmp = File(dir, "model.tmp")
             getApplication<Application>().contentResolver.openInputStream(uri)!!.use { i ->
                 tmp.outputStream().use { i.copyTo(it) }
             }
             check(tmp.renameTo(modelFile("custom"))) { "Gagal menyimpan model" }
         }
-        activate("custom")
+        activate("custom"); warmUp()
     }
 
     fun attach(uri: Uri) = task("Membaca file…") {
@@ -270,14 +274,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             image = null
             lastPicture = picture
             stopped = false
+            replying = true
             add(Msg(true, text))
-            add(Msg(false, if (conversation == null) "_Memuat model, pertama kali bisa beberapa menit…_" else "_Berpikir…_"))
+            add(Msg(false, if (engine == null) "_Memuat model, pertama kali bisa beberapa menit…_" else "_Berpikir…_"))
             var answer = ""
             try {
                 val chat = conversation ?: withContext(Dispatchers.IO) { start(past) }.also { conversation = it }
                 replaceLast("_Berpikir…_")
-                generating = true
-                withContext(Dispatchers.IO) {
+                generating = !stopped
+                if (!stopped) withContext(Dispatchers.IO) {
                     val request = if (picture == null) Contents.of(text) else Contents.of(Content.ImageFile(picture), Content.Text(text))
                     chat.sendMessageAsync(request).collect {
                         answer += it.toString()
@@ -294,6 +299,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } finally {
                 generating = false
+                replying = false
                 if (stopped) { reset(); replaceLast("$answer\n\n_(dihentikan)_") }
                 save()
             }
@@ -319,18 +325,51 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         add(Msg(true, info)); reset()
     }
 
-    private fun start(past: List<Msg>): Conversation {
+    private val engineLock = Mutex()
+    private var backendName = ""
+
+    private suspend fun ensureEngine(): Engine = engineLock.withLock {
+        engine ?: withContext(Dispatchers.IO) {
+            val cache = File(dir, "engine-cache").apply { mkdirs() } // tidak ikut terhapus saat cache dibersihkan
+            fun load(b: Backend) = Engine(EngineConfig(modelPath = model.path, backend = b, visionBackend = b, cacheDir = cache.path))
+                .also { try { it.initialize() } catch (x: Exception) { it.close(); throw x } }
+            // penanda: kalau aplikasi mati saat memuat, jangan muat otomatis lagi
+            prefs.edit().putBoolean("loading", true).commit()
+            try {
+                // kalau GPU gagal, pakai CPU
+                val fast = if (gpu) runCatching { load(Backend.GPU()) }.getOrNull() else null
+                backendName = if (fast != null) "GPU" else "CPU"
+                fast ?: load(Backend.CPU())
+            } finally {
+                prefs.edit().putBoolean("loading", false).apply()
+            }
+        }.also { engine = it }
+    }
+
+    // muat model di latar belakang begitu aplikasi dibuka
+    private fun warmUp() {
+        if (!model.exists()) return
+        viewModelScope.launch {
+            if (!busy) status = "Menyiapkan model…"
+            val result = try { ensureEngine(); "Siap ($backendName)" }
+            catch (e: CancellationException) { throw e }
+            catch (e: Throwable) { "Gagal memuat model: ${e.message}" }
+            if (!busy) status = result
+        }
+    }
+
+    private fun closeEngine() {
+        viewModelScope.launch { engineLock.withLock { engine?.close(); engine = null } }
+    }
+
+    private suspend fun start(past: List<Msg>): Conversation {
         val app = getApplication<Application>()
-        fun load(b: Backend) = Engine(EngineConfig(modelPath = model.path, backend = b, visionBackend = b, cacheDir = app.cacheDir.path))
-            .also { try { it.initialize() } catch (x: Exception) { it.close(); throw x } }
-        // kalau GPU gagal, pakai CPU
-        val e = engine ?: (if (gpu) runCatching { load(Backend.GPU()) }.getOrNull() ?: load(Backend.CPU()) else load(Backend.CPU()))
-            .also { engine = it }
+        val e = ensureEngine()
         val ws = File(dir, "ws/${current.id}").apply { mkdirs() }
         return e.createConversation(ConversationConfig(
             systemInstruction = Contents.of("Kamu asisten pemecah masalah. Jawab dalam bahasa pengguna. Pakai alat untuk menghitung dan membaca file, dan writeFile untuk menyimpan hasil perbaikan. Panggil remember hanya jika pengguna meminta diingat.\nCatatan tentang pengguna:\n$memory"),
             // hanya 20 pesan terakhir agar muat di konteks
-            initialMessages = past.takeLast(20).map { if (it.user) Message.user(it.text) else Message.model(it.text) },
+            initialMessages = past.takeLast(10).map { if (it.user) Message.user(it.text) else Message.model(it.text) },
             tools = listOf(tool(Tools(app, ws, ::remember) { python(it, ws) }))
         ))
     }
@@ -358,4 +397,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }.getOrDefault(emptyList())
 
     override fun onCleared() { conversation?.close(); engine?.close() }
+
+    init {
+        if (prefs.getBoolean("loading", false)) prefs.edit().putBoolean("loading", false).apply()
+        else warmUp()
+    }
 }
